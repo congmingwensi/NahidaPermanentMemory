@@ -44,7 +44,7 @@ async def replay_messages(user_id: str, messages: list[tuple[int, str]]) -> None
         print(f"[{index}/{len(messages)}] line={line_number} user_id={user_id}", flush=True)
         for attempt in range(1, 5):
             try:
-                await manager.run_memory(user_id, content)
+                await manager.add_memory(user_id, content)
                 break
             except Exception as exc:
                 if attempt == 4:

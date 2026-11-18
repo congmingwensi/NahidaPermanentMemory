@@ -12,7 +12,7 @@ else:
 
 
 async def main():
-    result = await manager.run_memory("demo_user", "我喜欢喝茉莉花茶，请记住这个偏好。")
+    result = await manager.add_memory("demo_user", "我喜欢喝茉莉花茶，请记住这个偏好。")
     print("记忆处理完成，大字段数：", len(result["history_memory"]))
 
 

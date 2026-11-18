@@ -24,12 +24,46 @@ class Neo4jMemoryStore:
             for statement in statements:
                 session.run(statement).consume()
 
+    def list_message_vectors(self, user_id: str) -> list[dict]:
+        """Read every stored source message for this user, including cached vectors."""
+        with self.driver.session(database=self.database) as session:
+            return session.execute_read(lambda tx: tx.run(
+                "MATCH (m:NahidaMemoryMessage {user_id:$uid}) "
+                "RETURN m.message_id AS message_id,m.content AS content,m.embedding AS embedding,"
+                "m.embedding_model AS embedding_model ORDER BY m.message_id", uid=user_id,
+            ).data())
+
+    def save_message_embeddings(self, user_id: str, messages: list[dict], model: str) -> None:
+        """Cache vectors while preserving source content, timestamps and relationships."""
+        with self.driver.session(database=self.database) as session:
+            def write(tx):
+                row = tx.run(
+                    "UNWIND $messages AS item "
+                    "MATCH (m:NahidaMemoryMessage {user_id:$uid,message_id:item.message_id}) "
+                    "WHERE m.content=item.content "
+                    "SET m.embedding=item.embedding,m.embedding_model=$model "
+                    "RETURN count(m) AS updated", uid=user_id, messages=messages, model=model,
+                ).single(strict=True)
+                if row["updated"] != len(messages):
+                    raise RuntimeError("原始消息发生变化，请重新查询")
+            session.execute_write(write)
+
+    def get_entries_for_messages(self, user_id: str, message_ids: list[str]) -> list[dict]:
+        """Resolve selected sources to entries, always scoped to their owner."""
+        with self.driver.session(database=self.database) as session:
+            return session.execute_read(lambda tx: tx.run(
+                "MATCH (e:NahidaMemoryEntry {user_id:$uid})-[:HAS_MESSAGE]->"
+                "(m:NahidaMemoryMessage {user_id:$uid}) WHERE m.message_id IN $ids "
+                "RETURN DISTINCT e.entry_id AS entry_id,m{.message_id,.content} AS message "
+                "ORDER BY entry_id,message.message_id", uid=user_id, ids=message_ids,
+            ).data())
+
     def list_topic_names(self, user_id: str) -> list[str]:
-        """读取当前用户全部大字段名称，供 Agent 选择分类。"""
+        """按更新时间从近到远读取当前用户全部大字段名称，同小时按名称排序。"""
         with self.driver.session(database=self.database) as session:
             return session.execute_read(lambda tx: [row["name"] for row in tx.run(
                 "MATCH (t:NahidaMemoryTopic {user_id:$user_id}) "
-                "RETURN t.name AS name ORDER BY name", user_id=user_id,
+                "RETURN t.name AS name ORDER BY t.updatetime DESC, t.name ASC", user_id=user_id,
             )])
 
     def list_topic_vectors(self, user_id: str) -> list[dict]:
@@ -40,13 +74,32 @@ class Neo4jMemoryStore:
                 "t.embedding_model AS embedding_model", user_id=user_id
             ).data())
 
-    def list_entry_vectors(self, user_id: str, topic_id: str) -> list[dict]:
+    def list_entry_vectors(self, user_id: str, topic_id: str | None = None) -> list[dict]:
+        """Read one topic's entries, or all historical entries owned by this user."""
+        match = (
+            "MATCH (t:NahidaMemoryTopic {user_id:$user_id})"
+            "-[:HAS_ENTRY]->(e:NahidaMemoryEntry {user_id:$user_id}) "
+        )
+        if topic_id is not None:
+            match += "WHERE t.topic_id=$topic_id "
         with self.driver.session(database=self.database) as session:
             return session.execute_read(lambda tx: tx.run(
-                "MATCH (t:NahidaMemoryTopic {user_id:$user_id, topic_id:$topic_id})"
-                "-[:HAS_ENTRY]->(e:NahidaMemoryEntry {user_id:$user_id}) "
-                "RETURN e.entry_id AS entry_id, e.summary AS summary, e.memory_types AS memory_types, e.embedding AS embedding, "
-                "e.embedding_model AS embedding_model", user_id=user_id, topic_id=topic_id
+                match +
+                "RETURN DISTINCT e.entry_id AS entry_id, e.summary AS summary, e.memory_types AS memory_types, e.embedding AS embedding, "
+                "e.embedding_model AS embedding_model, e.updatetime AS updatetime ORDER BY e.entry_id",
+                user_id=user_id, topic_id=topic_id,
+            ).data())
+
+    def get_entry_messages(self, user_id: str, entry_ids: list[str]) -> list[dict]:
+        """Read selected entries and all their source messages within the same user."""
+        with self.driver.session(database=self.database) as session:
+            return session.execute_read(lambda tx: tx.run(
+                "MATCH (:NahidaMemoryTopic {user_id:$uid})-[:HAS_ENTRY]->"
+                "(e:NahidaMemoryEntry {user_id:$uid}) WHERE e.entry_id IN $ids "
+                "OPTIONAL MATCH (e)-[:HAS_MESSAGE]->(m:NahidaMemoryMessage {user_id:$uid}) "
+                "RETURN e{.entry_id,.summary,.updatetime} AS entry, "
+                "collect(DISTINCT m{.message_id,.content}) AS messages ORDER BY entry.entry_id",
+                uid=user_id, ids=entry_ids,
             ).data())
 
     def write_memory(self, record: dict, topic_vector: list[float], entry_vector: list[float],
@@ -170,18 +223,24 @@ class Neo4jMemoryStore:
         with self.driver.session(database=self.database) as session:
             return session.execute_read(read)
 
-    def get_recent_topics(self, user_id: str, count: int, cutoff: str) -> list[dict]:
+    def get_recent_topics(self, user_id: str, count: int, cutoff: str | None,
+                         topic_names: list[str] | None = None) -> list[dict]:
         self._validate_count(count)
 
         def read(tx):
-            topics = [dict(row["topic"]) for row in tx.run(
-                "MATCH (t:NahidaMemoryTopic {user_id:$uid}) "
+            query = "MATCH (t:NahidaMemoryTopic {user_id:$uid}) "
+            if topic_names is not None:
+                query += "WHERE t.name IN $names "
+            query += (
                 "RETURN t{.topic_id,.name,.weight,.created_at,.updatetime} AS topic "
-                "ORDER BY t.updatetime DESC LIMIT $count", uid=user_id, count=count,
+                "ORDER BY t.updatetime DESC LIMIT $count"
+            )
+            topics = [dict(row["topic"]) for row in tx.run(
+                query, uid=user_id, count=count, names=topic_names,
             )]
             for topic in topics:
                 latest = self._read_entries(tx, user_id, topic["topic_id"], count=10)
-                recent = self._read_entries(tx, user_id, topic["topic_id"], cutoff=cutoff)
+                recent = self._read_entries(tx, user_id, topic["topic_id"], cutoff=cutoff) if cutoff is not None else []
                 entries = {entry["entry_id"]: entry for entry in [*latest, *recent]}
                 topic["entries"] = sorted(entries.values(), key=lambda entry: entry["updatetime"], reverse=True)
             return topics

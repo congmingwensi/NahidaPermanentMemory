@@ -1,4 +1,4 @@
-"""Minimal chat application: memory -> context -> one reply -> persist conversation."""
+"""Minimal chat application: query -> context -> reply -> persist -> add memory."""
 import argparse
 import asyncio
 import json
@@ -18,9 +18,8 @@ else:
 
 
 async def chat_once(user_id: str, user_message: str) -> str:
-    # run_memory extracts User facts/background, calls get_history_memory,
-    # and persists this user's refreshed memory and background to app_state.
-    await manager.run_memory(user_id, user_message)
+    # Query activates relevant topics and refreshes the recent context in app_state.
+    memory_message = await manager.query_memory(user_id, user_message)
     windows, memories, backgrounds = replay.load_app_state()
     messages = list(windows.get(user_id, []))
     context = dict(
@@ -28,6 +27,7 @@ async def chat_once(user_id: str, user_message: str) -> str:
         background=backgrounds.get(user_id, {}),
         message_window=messages,
         user_message=user_message,
+        memory_message=memory_message,
     )
 
     # This is the final post_chat stage: one normal model request, without tools.
@@ -52,6 +52,7 @@ async def chat_once(user_id: str, user_message: str) -> str:
             dict(author="User", content=user_message),
             dict(author="assistant", content=answer),
         ], ensure_ascii=False) + "\n")
+    await manager.add_memory(user_id, user_message, assistant_message=answer)
     return answer
 
 

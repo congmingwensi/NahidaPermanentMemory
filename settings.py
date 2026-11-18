@@ -6,7 +6,7 @@ from pathlib import Path
 from dotenv import dotenv_values
 
 MEMORY_DIR = Path(__file__).resolve().parent
-HISTORY_TOPIC_LIMIT = 5
+HISTORY_TOPIC_LIMIT = 3
 
 
 @dataclass(frozen=True)
