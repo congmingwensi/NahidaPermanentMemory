@@ -19,7 +19,7 @@ class MemorySettings:
     embedding_model: str = "text-embedding-3-small"
     openai_base_url: str | None = None
     topic_threshold: float = 0.75
-    entry_threshold: float = 0.6
+    entry_threshold: float = 0.75
     merge_model: str = "gpt-6-luna"
 
     @classmethod

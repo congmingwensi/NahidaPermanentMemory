@@ -2,15 +2,19 @@
 import asyncio
 import json
 import logging
+import re
 from logging.handlers import RotatingFileHandler
+from math import log1p
 
 from dataclasses import dataclass, field
 from contextlib import AsyncExitStack, ExitStack, closing
 from datetime import datetime, timedelta
+from itertools import zip_longest
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from agents import Agent, Runner, RunContextWrapper, ModelSettings, function_tool
+from agents.agent import ToolsToFinalOutputResult
 from openai import AsyncOpenAI
 from agents import OpenAIResponsesModel, set_tracing_export_api_key
 
@@ -62,22 +66,62 @@ class MemoryContext:
     query_state: dict = field(default_factory=dict)
 
 
-@function_tool
-async def match_entry(ctx: RunContextWrapper[MemoryContext], query: str) -> list[dict]:
-    """用一个补全指代的主谓宾查询句，检索当前用户全部历史 entry 的相似度前30条。
+def _rank_by_words(entries: list[dict], words: str, text_key: str) -> list[dict]:
+    """按 BM25 排序，关键词由 Agent 分好。"""
+    keywords = dict.fromkeys(words.casefold().split())
+    if not entries or not keywords:
+        return []
+
+    patterns = []
+    for word in keywords:
+        # 中文允许连续短语命中，ASCII 标识符按边界匹配。
+        start = r"(?<![a-z0-9_])" if re.fullmatch(r"[a-z0-9_]", word[0]) else ""
+        end = r"(?![a-z0-9_])" if re.fullmatch(r"[a-z0-9_]", word[-1]) else ""
+        patterns.append(re.compile(start + re.escape(word) + end))
+
+    summaries = [entry[text_key].casefold() for entry in entries]
+    # ponytail: 长度按汉字和连续词计数，查询词直接匹配，暂不引入中文分词索引。
+    lengths = [len(re.findall(r"[\u3400-\u9fff]|[^\W\u3400-\u9fff]+", summary)) for summary in summaries]
+    avg_length = max(1, sum(lengths) / len(entries))
+    length_factors = [0.5 * (0.8 + 0.2 * length / avg_length) for length in lengths]
+    scores = [0.0] * len(entries)
+    for pattern in patterns:
+        counts = [len(pattern.findall(summary)) for summary in summaries]
+        df = sum(count > 0 for count in counts)
+        idf = log1p((len(entries) - df + 0.5) / (df + 0.5))
+        for index, count in enumerate(counts):
+            scores[index] += idf * 1.5 * count / (count + length_factors[index])
+    ranking = sorted(range(len(entries)), key=scores.__getitem__, reverse=True)
+    return [entries[index] for index in ranking if scores[index] > 0]
+
+
+def _merge_search_ranks(query_matches: list[dict], word_matches: list[dict], id_key: str) -> list[dict]:
+    repeated = {item[id_key] for item in query_matches} & {item[id_key] for item in word_matches}
+    query_matches = [item for item in query_matches if item[id_key] not in repeated]
+    if repeated:
+        word_matches = [item for _, item in sorted(
+            enumerate(word_matches),
+            key=lambda pair: (pair[0] - 2, 0) if pair[1][id_key] in repeated else (pair[0], 1),
+        )]
+    return [item for pair in zip_longest(word_matches[:5], query_matches[:5])
+            for item in pair if item is not None]
+
+
+@function_tool(strict_mode=False)
+async def match_entry(ctx: RunContextWrapper[MemoryContext], query: str = "", words: str = "") -> list[dict]:
+    """用主谓宾句子和关键词检索当前用户的历史 Entry。
 
     Args:
-        query: 表达本轮一个回忆目标的完整句子，包含明确主体、行为和对象。
+        query: 补全指代的主谓宾句子，留空则跳过向量检索。
+        words: 用空格分隔的关键词或短语，留空则跳过 BM25 检索。
 
-    每轮成功检索一次；搜索范围排除已提供的 history_memory，按余弦相似度排序。
-    返回 id、entry、updatetime，候选保存在本轮 MemoryContext，供 get_entry_message 使用。
+    排除已提供的概述。双路重复项从向量结果移除，在关键词结果中提前两位。
+    向量和关键词各取至多五条，按关键词第1、向量第1、关键词第2、向量第2的顺序交错返回。
+    任一路用完后继续返回另一路剩余候选，供 get_entry_message 按 ID 读取。
     """
-    logger.info("match_entry user_id=%s params=%s", ctx.context.user_id, {"query": query})
+    logger.info("match_entry user_id=%s params=%s", ctx.context.user_id, {"query": query, "words": words})
     state = ctx.context.query_state
-    if "candidates" in state:
-        raise ValueError("本轮检索已完成，请根据已返回的候选继续选择 entry")
-    if not query.strip():
-        raise ValueError("查询概述需要为非空的完整句子")
+    query, words = query.strip(), words.strip()
 
     def search():
         settings = MemorySettings.from_env()
@@ -88,82 +132,139 @@ async def match_entry(ctx: RunContextWrapper[MemoryContext], query: str) -> list
                    if entry["summary"] not in visible
                    and f'{entry["updatetime"]} {entry["summary"]}' not in visible]
         if not entries:
-            return []
-        with closing(EmbeddingClient(settings)) as embedding:
-            vector = embedding.embed_texts([query.strip()])[0]
-            matches = embedding.find_topk(vector, entries, threshold=float("-inf"), limit=30)
-        return [dict(id=entry["entry_id"], entry=entry["summary"], updatetime=entry["updatetime"])
-                for entry in matches]
+            return [], None
+        query_matches = []
+        vector = None
+        if query:
+            with closing(EmbeddingClient(settings)) as embedding:
+                vector = embedding.embed_texts([query])[0]
+                query_matches = embedding.find_topk(vector, entries, threshold=float("-inf"), limit=30)
 
-    candidates = await asyncio.to_thread(search)
-    state["candidates"] = {entry["id"]: entry for entry in candidates}
+        word_matches = _rank_by_words(entries, words, "summary")
+        ranked = _merge_search_ranks(query_matches, word_matches, "entry_id")
+        return [dict(id=entry["entry_id"], entry=entry["summary"], updatetime=entry["updatetime"])
+                for entry in ranked], vector
+
+    candidates, vector = await asyncio.to_thread(search) if query or words else ([], None)
+    state.update(query=query, words=words, query_vector=vector)
+    state.setdefault("candidates", {}).update({entry["id"]: entry for entry in candidates})
     return candidates
 
 
 @function_tool
 async def get_entry_message(ctx: RunContextWrapper[MemoryContext], entry_ids: list[str]) -> dict:
-    """读取本轮候选 entry 的概述和全部 user/assistant 来源对话，并保存到本轮上下文。
+    """读取选中 Entry 的概述，用本轮 query 和 words 对全部来源对话重新排序。
 
     Args:
         entry_ids: 从 match_entry 候选中选择的 entry ID，建议总计0～3个，无相关候选时传空列表。
 
-    返回 {entry_id: {entry, updatetime, messages: {message_id: 原始对话}}}。
+    entries 保存概述，messages 按交错排名返回至多5条关键词和5条向量结果。
+    每条原文附带 message_id 和关联的 entry_ids，供 struct_message 选择。
+    可分批读取；本次返回本批原文，本轮上下文按 entry_id、message_id 累加去重。
     """
     logger.info("get_entry_message user_id=%s params=%s", ctx.context.user_id, {"entry_ids": entry_ids})
     state = ctx.context.query_state
     if "candidates" not in state:
         raise ValueError("请先调用 match_entry 获取候选")
-    if "selected_entries" in state:
-        raise ValueError("本轮原文已读取，请从已返回的原文选择 message")
     entry_ids = list(dict.fromkeys(entry_ids))
     if any(entry_id not in state["candidates"] for entry_id in entry_ids):
         raise ValueError("entry_ids 需要来自本轮 match_entry 候选")
 
-    def read():
-        with closing(Neo4jMemoryStore(MemorySettings.from_env())) as store:
-            return store.get_entry_messages(ctx.context.user_id, entry_ids)
+    query, words = state.get("query", ""), state.get("words", "")
 
-    rows = await asyncio.to_thread(read) if entry_ids else []
+    def read():
+        settings = MemorySettings.from_env()
+        with closing(Neo4jMemoryStore(settings)) as store:
+            if query:
+                rows = store.get_entry_messages(ctx.context.user_id, entry_ids, include_embeddings=True)
+            else:
+                rows = store.get_entry_messages(ctx.context.user_id, entry_ids)
+        messages = {message["message_id"]: message for row in rows for message in row["messages"]}
+        query_matches = []
+        if query and messages:
+            with closing(EmbeddingClient(settings)) as embedding:
+                vector = state.get("query_vector")
+                if vector is None:
+                    vector = embedding.embed_texts([query])[0]
+                missing = [message for message in messages.values()
+                           if not message.get("embedding") or message.get("embedding_model") != embedding.model]
+                # ponytail: 缺失的原文向量分批计算，仅在本轮使用。
+                for offset in range(0, len(missing), 64):
+                    batch = missing[offset:offset + 64]
+                    vectors = embedding.embed_texts([message["content"] for message in batch])
+                    for message, message_vector in zip(batch, vectors):
+                        message.update(embedding=message_vector, embedding_model=embedding.model)
+                query_matches = embedding.find_topk(vector, list(messages.values()),
+                                                    threshold=float("-inf"), limit=30)
+        word_matches = _rank_by_words(list(messages.values()), words, "content")
+        return rows, _merge_search_ranks(query_matches, word_matches, "message_id")
+
+    rows, ranked = await asyncio.to_thread(read) if entry_ids else ([], [])
     by_id = {row["entry"]["entry_id"]: row for row in rows}
     if any(entry_id not in by_id for entry_id in entry_ids):
         raise ValueError("所选 entry 已发生变化，请使用当前仍存在的候选")
+    ranked_ids = {message["message_id"] for message in ranked}
     selected = {
         entry_id: dict(entry=by_id[entry_id]["entry"]["summary"],
                        updatetime=by_id[entry_id]["entry"]["updatetime"],
                        messages={message["message_id"]: message["content"]
-                                 for message in by_id[entry_id]["messages"]})
+                                 for message in by_id[entry_id]["messages"]
+                                 if not (query or words) or message["message_id"] in ranked_ids})
         for entry_id in entry_ids
     }
-    state["selected_entries"] = selected
-    return selected
+    accumulated = state.setdefault("selected_entries", {})
+    for entry_id, entry in selected.items():
+        previous_messages = accumulated.get(entry_id, {}).get("messages", {})
+        accumulated[entry_id] = {**entry, "messages": {**previous_messages, **entry["messages"]}}
+    if not entry_ids or not (query or words):
+        return selected
+    return {
+        "entries": {entry_id: dict(entry=entry["entry"], updatetime=entry["updatetime"])
+                    for entry_id, entry in selected.items()},
+        "messages": [
+            dict(message_id=message["message_id"], content=message["content"],
+                 entry_ids=[entry_id for entry_id, entry in selected.items()
+                            if message["message_id"] in entry["messages"]])
+            for message in ranked
+        ],
+    }
 
 
 @function_tool
-def struct_message(ctx: RunContextWrapper[MemoryContext], message_ids: list[str]) -> dict:
-    """从本轮已读取的原文中选择消息，拼接最终 memory_message 并结束查询。
+def struct_message(ctx: RunContextWrapper[MemoryContext], message_ids: list[str], finish: bool = True) -> dict:
+    """从本轮已读取的原文中选择消息，累加 memory_message，可继续检索或结束查询。
 
     Args:
         message_ids: get_entry_message 返回的消息 ID，建议0～5条，无有用原文时传空列表。
+        finish: True 保存并结束查询；False 保存本批选择，继续检索或选择其他消息。
 
     返回 {entry_id: {entry, updatetime, messages: {message_id: 原始对话}}}。
-    概述与原文来自本轮已选 entry，结果保存到 MemoryContext，供 query_memory 返回。
+    概述与原文来自本轮累计已读 entry，结果按 message_id 累加去重并保存到 MemoryContext。
+    空列表保留本轮已选结果；本轮尚无选择时返回空字典。
     """
-    logger.info("struct_message user_id=%s params=%s", ctx.context.user_id, {"message_ids": message_ids})
+    logger.info("struct_message user_id=%s params=%s", ctx.context.user_id, {"message_ids": message_ids, "finish": finish})
     state = ctx.context.query_state
     if "selected_entries" not in state:
         raise ValueError("请先调用 get_entry_message 阅读原文")
     selected = state["selected_entries"]
     message_ids = list(dict.fromkeys(message_ids))
     available = {message_id for entry in selected.values() for message_id in entry["messages"]}
-    if any(message_id not in available for message_id in message_ids):
-        raise ValueError("message_ids 需要来自本轮已读取的原文")
-    result = {}
+    invalid = [message_id for message_id in message_ids if message_id not in available]
+    if invalid:
+        logger.warning("struct_message invalid_message_ids user_id=%s invalid=%s available=%s",
+                       ctx.context.user_id, invalid, sorted(available))
+        raise ValueError(f"message_ids 需要来自本轮已读取的原文；无效 ID：{invalid}；"
+                         f"可用 ID：{sorted(available)}。请重新选择可用 ID 并原样传入 struct_message。")
+    result = {entry_id: {**entry, "messages": dict(entry["messages"])}
+              for entry_id, entry in state.get("memory_message", {}).items()}
     for entry_id, entry in selected.items():
         messages = {message_id: entry["messages"][message_id]
                     for message_id in message_ids if message_id in entry["messages"]}
         if messages:
-            result[entry_id] = {**entry, "messages": messages}
+            previous_messages = result.get(entry_id, {}).get("messages", {})
+            result[entry_id] = {**entry, "messages": {**previous_messages, **messages}}
     state["memory_message"] = result
+    state["query_finished"] = finish
     return result
 
 
@@ -199,8 +300,10 @@ MERGE_SUMMARY_INSTRUCTIONS = """你负责将已有记忆概述和本次新概述
 计划用“计划”，愿望用“想”，邀请用“邀请”直接表达，事件状态以用户明确提供的信息为准。
 概述正文由事件事实和用户明确表达的感受组成，记忆价值由 memory_types 表达。
 旧概述中的分析性说明在合并时精简为对应事实。
-例如：“邀请纳西妲去小巷逛逛。”；“在广场休息，看人来人往。”
-"""
+例如：“邀请纳西妲去小巷逛逛。”；“在钟楼广场休息，看人来人往。”
+user_id 为 alian 时，老婆、妻子、爱人均指纳西妲，相关人物统一称为纳西妲。
+合并后的概述须严格保持与输入资料相同的语言，不要转换语言。
+最终输出合并后的概述正文，覆盖新旧信息，表达紧凑、完整、可独立理解。"""
 
 
 def _merge_summaries(client, model: str, user_id: str, old_summary: str, new_summary: str) -> str:
@@ -498,12 +601,13 @@ MEMORY_LEAF_INSTRUCTIONS = """
             同一事实写一次，同日事件共用日期；篇幅随重要信息量确定。
             计划用“计划”，愿望用“想”，邀请用“邀请”直接表达，事件状态以用户明确提供的信息为准。
             正文由事件事实和用户明确表达的感受组成，记忆价值由 memory_types 表达。
+            【语言一致性】大字段 topic 与小阶段概述 summary 均须严格依照输入原文的语言生成，不要将原文翻译或转换为其他语言。
             例如：“邀请纳西妲去小巷逛逛。”；“花15元买了石榴汁，觉得很新鲜。”
             memory_types：上述六个维度中适用的类型列表。
             程序通过本轮运行上下文附加当前用户原文和消息 UUID，并自动生成年月日时记录时间。
             新增和匹配由同一次调用完成：程序检索当前用户全部大字段的名称向量，
             取相似度 > 0.75 的 top1 归入已有字段；其余情况以 topic 新建。
-            选定字段内，概述相似度 > 0.6 时，由程序调用 .env 中 MODEL 配置的模型整合旧概述与本次新概述，
+            选定字段内，概述相似度 > 0.75 时，由程序调用 .env 中 MODEL 配置的模型整合旧概述与本次新概述，
             保留新旧关键事实后保存合并概述、重新生成的向量、类型并集和更新时间；其余情况新增小阶段。
             每次成功新增或覆盖，大字段 weight 增加 0.1，大小字段时间同步更新。当前窗口展示近期字段。
 
@@ -534,6 +638,27 @@ MEMORY_LEAF_INSTRUCTIONS = """
             记忆和背景维护完成后结束运行，最终回复正文留空。
             通过 function tool 的返回值核对执行结果，程序随后从 Neo4j 刷新近期记忆窗口。
             """
+
+# 暂停按当前话题筛选，保留旧提示词供后续恢复。
+#             【本轮完成】
+#             记忆和背景维护完成后，按以下顺序完成本轮历史筛选：
+#             1. 根据用户当前内容，结合最近对话理解指代，从输入的 existing_topics 全部名称及本轮新建主题中拟定候选 topics 列表。
+#                existing_topics 按 updatetime 从近到远排列，第一项最近，第二项其次；同一小时内按名称排序。
+#                history_memory 是上轮筛选留下的部分记忆；本轮候选范围以全部主题目录为准。
+#             2. 候选列表非空时，先调用 get_topic_memory(topics)，读取候选主题各自最近10条记忆。
+#                依据工具返回的具体内容判断相关性；需要其他主题补充时，继续调用 get_topic_memory 查看。
+#                工具返回缺失名称时，依据已有主题的完整名称修正查询。
+#             3. 从已查看内容的主题中，优先选择两个不同主题：与用户当前信息最契合的主题，以及 existing_topics 第一项所代表的最近更新主题，兼顾当前需求与话题连续性。
+#                两者相同时，可从最近对话、接下来的计划及其余近期主题中补充一个相关主题，并先查看其内容。
+#                最终数量由实际相关性决定，支持单个主题；需要更多主题时按相关性补充，本轮无需历史记忆时传入 []。
+#                最后调用 select_history_memory(topics)，使用已有完整名称列表。
+#             该工具从 Neo4j 读取所选主题的最近10条与24小时内小阶段并集，替换本轮 app_state.history_memory。
+#             根据工具返回的缺失字段或保存错误修正选择，成功完成后结束本轮。
+#             通过 function tool 完成本轮记忆和背景操作，依据工具返回值核对执行结果。
+#             完成必要的工具调用后结束运行，最终回复正文留空。
+#             当前信息保持原状时，完成历史记忆筛选后结束运行，最终回复正文同样留空。
+#             工具返回值和程序日志记录本轮执行情况。
+
 
 BACKGROUND_INSTRUCTIONS = """
             【当前背景维护】
@@ -576,22 +701,40 @@ existing_topics 是当前用户的全部 Topic 名称，按更新时间从近到
 1. 理解用户当前表达，结合近期对话和已有记忆补全指代，确定本轮最需要回忆的一件事。
 将这个目标写成一句完整的主语—谓语—宾语查询句，明确主体、行为与对象，保留原有否定和具体名称。
 查询句描述需要寻找的历史信息，事实以输入明确提供的内容为依据。
-调用一次 match_entry(query)。它在当前用户全部历史 entry 中按相似度返回前30条，时间作为历史资料阅读。
+把该句作为 query，并从回忆目标提取有辨识度的关键词作为 words，用空格分隔。
+查询句 query 与关键词 words 均须严格依照当前问题和原文的语言生成，不要转换语言。
+优先保留具体人名、地点、物件、事件和原有名称，例如「含光门 栗子 西安城墙」。
+调用 match_entry(query, words)。没有适合的查询句或关键词时，可省略对应参数或传空字符串。
 2. 围绕这个查询目标阅读候选概述，选择能补充当前回答所需事实、理由、细节或约定的 entry，建议0～3个。
-调用一次 get_entry_message(entry_ids)，ID 使用 match_entry 返回的 id；无相关候选时传 []。
+调用 get_entry_message(entry_ids)，ID 使用 match_entry 返回的 id；无相关候选时传 []。
+工具沿用最近一次查询的 query 和 words，在所选 Entry 的全部来源对话中重排，返回 entries 概述与 messages 原文列表。
+需要补充候选时，可再次调用 match_entry，再调用 get_entry_message 阅读原文；本轮候选与已读原文持续累加并按 ID 去重。
 3. 围绕同一个查询目标阅读所选 entry 的关联原文，选择对当前回答有帮助的 message，建议0～5条。
 原文中的 user 与 assistant 分别代表用户和助手，观点、建议、计划与确认按各自说话身份和原意理解。
 user_id 为 alian 时，用户所说的老婆、妻子、爱人、纳西妲均指纳西妲。
-调用 struct_message(message_ids)，ID 使用刚读取的原文 ID；无有用原文时传 []。
-struct_message 的返回值就是本轮最终历史关联信息，调用成功即完成任务。
+调用 struct_message(message_ids, finish)，ID 可来自本轮任意一次已读取的原文；无有用原文时传 []。
+分批选择时传 finish=False，本批消息累加保存后继续检索；完成全部选择后传 finish=True，返回全部累计结果并结束。
+本轮累计消息按 message_id 去重，同一消息在不同 entry 下保留各自的关联。最后可传空列表及 finish=True 结束已保存的选择。
+工具提示消息 ID 无效时，从错误返回的可用 ID 中重新选择并原样传入，再次调用 struct_message。
+struct_message 在 finish=True 时的成功返回值就是本轮最终历史关联信息。
 """
+
+
+def _finish_memory_query(ctx: RunContextWrapper[MemoryContext], tool_results) -> ToolsToFinalOutputResult:
+    """struct_message 成功保存且显式结束时终止，空字典也是有效结果。"""
+    state = ctx.context.query_state
+    finished = state.get("query_finished", False) and "memory_message" in state and any(
+        result.tool.name == "struct_message" for result in tool_results
+    )
+    return ToolsToFinalOutputResult(is_final_output=finished,
+                                   final_output=state["memory_message"] if finished else None)
 
 
 def create_memory_fruit() -> Agent[MemoryContext]:
     """创建单目标历史检索 Agent，以 struct_message 的工具结果结束本轮。"""
     return Agent(name="memory_fruit", model="gpt-6-luna", instructions=MEMORY_FRUIT_INSTRUCTIONS,
                  tools=[increase_weight, match_entry, get_entry_message, struct_message],
-                 tool_use_behavior={"stop_at_tool_names": ["struct_message"]},
+                 tool_use_behavior=_finish_memory_query,
                  model_settings=ModelSettings(parallel_tool_calls=False))
 
 

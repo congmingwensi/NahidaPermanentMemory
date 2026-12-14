@@ -90,15 +90,16 @@ class Neo4jMemoryStore:
                 user_id=user_id, topic_id=topic_id,
             ).data())
 
-    def get_entry_messages(self, user_id: str, entry_ids: list[str]) -> list[dict]:
+    def get_entry_messages(self, user_id: str, entry_ids: list[str], *, include_embeddings: bool = False) -> list[dict]:
         """Read selected entries and all their source messages within the same user."""
+        message_fields = ".message_id,.content,.embedding,.embedding_model" if include_embeddings else ".message_id,.content"
         with self.driver.session(database=self.database) as session:
             return session.execute_read(lambda tx: tx.run(
                 "MATCH (:NahidaMemoryTopic {user_id:$uid})-[:HAS_ENTRY]->"
                 "(e:NahidaMemoryEntry {user_id:$uid}) WHERE e.entry_id IN $ids "
                 "OPTIONAL MATCH (e)-[:HAS_MESSAGE]->(m:NahidaMemoryMessage {user_id:$uid}) "
                 "RETURN e{.entry_id,.summary,.updatetime} AS entry, "
-                "collect(DISTINCT m{.message_id,.content}) AS messages ORDER BY entry.entry_id",
+                f"collect(DISTINCT m{{{message_fields}}}) AS messages ORDER BY entry.entry_id",
                 uid=user_id, ids=entry_ids,
             ).data())
 
